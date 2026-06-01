@@ -1,0 +1,21 @@
+# Virtual Environment
+venv/
+.env
+
+# Generated Charts
+charts_output/
+*.png
+
+# Python Cache
+__pycache__/
+*.pyc
+
+# VS Code
+.vscode/
+
+# Temporary Files
+temp_chart_code.py
+
+# OS Files
+.DS_Store
+Thumbs.db

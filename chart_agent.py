@@ -1,0 +1,852 @@
+"""
+ 
+Autonomous AI Data Visualization Agent System
+ 
+Multi-agent architecture using CrewAI + GPT-4o
+ 
+"""
+ 
+import os
+import sys
+import json
+import base64
+import subprocess
+import traceback
+import tempfile
+import re
+from pathlib import Path
+from dotenv import load_dotenv
+ 
+import pandas as pd
+import numpy as np
+from PIL import Image
+ 
+from crewai import Agent, Task, Crew, Process
+from crewai.tools import BaseTool
+from pydantic import BaseModel, Field
+from openai import OpenAI
+ 
+load_dotenv()
+ 
+# ─── Configuration ─────────────────────────────────────────────────────────────
+ 
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OUTPUT_DIR = Path("charts_output")
+OUTPUT_DIR.mkdir(exist_ok=True)
+MAX_RETRY_ROUNDS = 3
+ 
+client = OpenAI(api_key=OPENAI_API_KEY)
+ 
+ALL_CHART_TYPES = [
+    "bar", "histogram", "scatter", "line", "pie",
+    "heatmap", "box", "violin", "bubble", "area", "choropleth"
+]
+ 
+# ─── Shared State ──────────────────────────────────────────────────────────────
+ 
+class AgentState:
+    """Shared mutable state passed between agent tasks."""
+    def __init__(self):
+        self.csv_path: str = ""
+        self.df: pd.DataFrame = None
+        self.profile: dict = {}
+        self.profile_json: str = ""          # cached once for the whole session
+        self.profile_ready: bool = False     # set to True after first profiling
+        self.chart_plan: dict = {}
+        self.generated_code: str = ""        # code stored here, NOT passed via context
+        self.chart_path: str = ""
+        self.review_feedback: str = ""
+        self.used_chart_types: list = []     # tracks chart types used so far → rotation
+        self.results: list = []
+ 
+state = AgentState()
+ 
+# ─── Helper Functions ──────────────────────────────────────────────────────────
+ 
+def encode_image_base64(path: str) -> str:
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode("utf-8")
+ 
+def is_blank_chart(path: str) -> bool:
+    """Detect blank/nearly-blank charts using PIL."""
+    try:
+        img = Image.open(path).convert("L")
+        arr = np.array(img)
+        most_common = np.bincount(arr.flatten()).max()
+        return (most_common / arr.size) > 0.98
+    except Exception:
+        return True
+ 
+def sanitize_code(code: str) -> str:
+    """Strip markdown fences and block dangerous calls."""
+    code = code.replace("```python", "").replace("```", "").strip()
+    for dangerous in ["os.system", "subprocess", "shutil.rmtree", "__import__('os')"]:
+        code = code.replace(dangerous, "# BLOCKED")
+    return code
+ 
+def run_code_safely(code: str, output_path: str) -> tuple[bool, str]:
+    """Execute code in a subprocess with timeout."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
+        f.write(code)
+        tmp_path = f.name
+    try:
+        result = subprocess.run(
+            [sys.executable, tmp_path],
+            capture_output=True, text=True, timeout=60
+        )
+        os.unlink(tmp_path)
+        if result.returncode != 0:
+            return False, result.stderr
+        if not os.path.exists(output_path):
+            return False, "Chart file was not created."
+        if is_blank_chart(output_path):
+            return False, "Chart appears blank or invalid."
+        return True, "Chart generated successfully."
+    except subprocess.TimeoutExpired:
+        os.unlink(tmp_path)
+        return False, "Code execution timed out."
+    except Exception as e:
+        return False, str(e)
+ 
+def extract_json(text: str) -> dict:
+    """Robustly extract the first valid JSON object from a string."""
+    try:
+        return json.loads(text.strip())
+    except Exception:
+        pass
+    cleaned = text.replace("```json", "").replace("```", "").strip()
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        pass
+    candidates = re.findall(r'\{.*?\}', cleaned, re.DOTALL)
+    for candidate in reversed(candidates):
+        try:
+            return json.loads(candidate)
+        except Exception:
+            continue
+    return {"approved": False, "score": 0, "feedback": text[:300]}
+ 
+def print_code_block(code: str, chart_index):
+    """Pretty-print the generated Python code to the terminal."""
+    border = "─" * 60
+    print(f"\n{border}")
+    print(f"  📝 GENERATED PYTHON CODE  —  chart_{chart_index}.png")
+    print(f"{border}")
+    for i, line in enumerate(code.splitlines(), start=1):
+        print(f"  {i:>3} │ {line}")
+    print(f"{border}\n")
+ 
+# ─── Tool Schemas ──────────────────────────────────────────────────────────────
+ 
+class ProfileInput(BaseModel):
+    csv_path: str = Field(..., description="Path to the CSV file")
+    user_request: str = Field(default="general", description="The user's chart request")
+ 
+class PlanInput(BaseModel):
+    user_request: str = Field(..., description="The user's chart request")
+    avoid_chart_types: str = Field(default="", description="Comma-separated chart types already used")
+ 
+class CodeGenInput(BaseModel):
+    output_path: str = Field(..., description="Where to save the PNG")
+    feedback: str = Field(default="", description="Reviewer feedback from prior run")
+ 
+class ExecInput(BaseModel):
+    output_path: str = Field(..., description="Expected output PNG path")
+ 
+# ─── UPDATED: ReviewInput now includes profile_json for data accuracy checking ───
+class ReviewInput(BaseModel):
+    chart_path: str = Field(..., description="Path to the generated chart PNG")
+    user_request: str = Field(..., description="Original user chart request")
+    profile_json: str = Field(default="", description="Dataset profile JSON for data accuracy cross-checking")
+ 
+# ─── CrewAI Tools ─────────────────────────────────────────────────────────────
+ 
+class DataProfilingTool(BaseTool):
+    name: str = "data_profiling_tool"
+    description: str = "Profiles a CSV dataset: schema, stats, dtypes, nulls, sample rows. Runs ONCE and caches."
+    args_schema: type[BaseModel] = ProfileInput
+ 
+    def _run(self, csv_path: str, user_request: str = "general") -> str:
+        # SPEED FIX: return cached profile if already done
+        if state.profile_ready and state.profile_json:
+            print("  ⚡ Using cached dataset profile (skipping re-profiling)")
+            return state.profile_json
+        try:
+            df = pd.read_csv(csv_path, encoding_errors="replace")
+            state.df = df
+            state.csv_path = csv_path
+            numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+            categorical_cols = df.select_dtypes(include=["object", "category"]).columns.tolist()
+            datetime_cols = df.select_dtypes(include=["datetime64"]).columns.tolist()
+            for col in categorical_cols[:]:
+                try:
+                    pd.to_datetime(df[col], infer_datetime_format=True)
+                    datetime_cols.append(col)
+                except Exception:
+                    pass
+ 
+            stats = {}
+            for col in numeric_cols:
+                stats[col] = {
+                    "mean": round(float(df[col].mean()), 4),
+                    "std": round(float(df[col].std()), 4),
+                    "min": round(float(df[col].min()), 4),
+                    "max": round(float(df[col].max()), 4),
+                    "nulls": int(df[col].isna().sum()),
+                }
+            cardinality = {col: int(df[col].nunique()) for col in categorical_cols}
+            top_values = {col: df[col].value_counts().head(10).to_dict() for col in categorical_cols}
+            profile = {
+                "shape": list(df.shape),
+                "columns": df.columns.tolist(),
+                "numeric_columns": numeric_cols,
+                "categorical_columns": categorical_cols,
+                "datetime_columns": datetime_cols,
+                "numeric_stats": stats,
+                "cardinality": cardinality,
+                "top_values": top_values,
+                "null_counts": df.isna().sum().to_dict(),
+                "sample_rows": df.head(3).to_dict(orient="records"),
+                "dtypes": {col: str(dtype) for col, dtype in df.dtypes.items()},
+            }
+ 
+            state.profile = profile
+            state.profile_json = json.dumps(profile, default=str)
+            state.profile_ready = True
+            print("  ✅ Dataset profiled and cached for this session.")
+            return state.profile_json
+        except Exception as e:
+            return json.dumps({"error": str(e)})
+ 
+ 
+class ChartPlanningTool(BaseTool):
+    name: str = "chart_planning_tool"
+    description: str = "Decides the best chart type, columns, and aggregation. Avoids repeating chart types."
+    args_schema: type[BaseModel] = PlanInput
+ 
+    def _run(self, user_request: str, avoid_chart_types: str = "") -> str:
+        profile = state.profile
+        if not profile:
+            return json.dumps({"error": "Profile not loaded. Run data_profiling_tool first."})
+ 
+        # CHART ROTATION FIX
+        used = state.used_chart_types
+        available = [ct for ct in ALL_CHART_TYPES if ct not in used]
+        avoid_note = ""
+        if used:
+            avoid_note = (
+                f"\nALREADY USED chart types this session: {used}. "
+                f"You MUST pick a DIFFERENT chart type from this preferred list: {available}. "
+                f"Only reuse a type if no other type makes sense for the data."
+            )
+ 
+        prompt = f"""You are an expert data visualization strategist.
+ 
+Dataset Profile:
+{json.dumps(profile, indent=2, default=str)}
+User Request: "{user_request}"
+{avoid_note}
+Decide the BEST visualization. Return ONLY valid JSON with these keys:
+{{
+  "chart_type": "<histogram|bar|scatter|line|pie|heatmap|box|violin|bubble|area|choropleth>",
+  "x_column": "<column name or null>",
+  "y_column": "<column name or null>",
+  "color_column": "<column name or null>",
+  "size_column": "<column name or null>",
+  "aggregation": "<sum|mean|count|none>",
+  "top_n": <integer or null>,
+  "title": "<descriptive chart title>",
+  "subtitle": "<short description>",
+  "library": "<matplotlib|seaborn|plotly>",
+  "reasoning": "<brief explanation>"
+}}
+Rules:
+- For high cardinality categoricals (>20 unique), use top_n aggregation
+- Use seaborn for statistical charts (box, violin, heatmap)
+- Use plotly for geographic/interactive (choropleth, bubble, scatter3d)
+- Use matplotlib for simple bar/pie/histogram
+- Pick columns that best answer the user's question
+- Do NOT return markdown, only raw JSON."""
+        resp = client.chat.completions.create(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+        )
+        plan_str = resp.choices[0].message.content.strip()
+        plan_str = plan_str.replace("```json", "").replace("```", "").strip()
+        try:
+            plan = json.loads(plan_str)
+        except Exception:
+            cat_cols = profile.get("categorical_columns", [None])
+            num_cols = profile.get("numeric_columns", [None])
+            plan = {
+                "chart_type": available[0] if available else "bar",
+                "x_column": cat_cols[0] if cat_cols else None,
+                "y_column": num_cols[0] if num_cols else None,
+                "aggregation": "mean",
+                "top_n": 10,
+                "title": user_request[:60],
+                "subtitle": "Auto-generated chart",
+                "library": "matplotlib",
+                "reasoning": "Fallback plan due to parse error.",
+            }
+        chosen_type = plan.get("chart_type", "bar")
+        if chosen_type not in state.used_chart_types:
+            state.used_chart_types.append(chosen_type)
+        print(f"  📊 Chart type selected: {chosen_type}  |  Used so far: {state.used_chart_types}")
+        state.chart_plan = plan
+        return json.dumps(plan)
+ 
+ 
+class CodeGenerationTool(BaseTool):
+    name: str = "code_generation_tool"
+    description: str = "Generates complete Python visualization code from the current chart plan in state."
+    args_schema: type[BaseModel] = CodeGenInput
+ 
+    def _run(self, output_path: str, feedback: str = "") -> str:
+        plan = state.chart_plan
+        profile = state.profile
+        if not plan:
+            return "# ERROR: No chart plan found in state."
+        feedback_section = f"\nPrevious reviewer feedback to fix:\n{feedback}" if feedback else ""
+ 
+        prompt = f"""You are an expert Python data visualization engineer.
+ 
+Chart Plan:
+{json.dumps(plan, indent=2)}
+ 
+Dataset Profile:
+- File: {state.csv_path}
+- Columns: {profile.get('columns', [])}
+- Numeric: {profile.get('numeric_columns', [])}
+- Categorical: {profile.get('categorical_columns', [])}
+- Shape: {profile.get('shape', [])}
+- Sample rows: {json.dumps(profile.get('sample_rows', []), default=str)}
+- Numeric stats: {json.dumps(profile.get('numeric_stats', {}), default=str)}
+{feedback_section}
+ 
+Write COMPLETE, EXECUTABLE Python code to create this chart.
+Save the final chart as: {output_path}
+ 
+Requirements:
+1. Load data with pd.read_csv("{state.csv_path}")
+2. Apply top_n={plan.get('top_n')} filtering if cardinality is high
+3. Apply aggregation: {plan.get('aggregation', 'none')}
+4. Use library: {plan.get('library', 'matplotlib')}
+5. Chart type: {plan.get('chart_type')}
+6. Add: title, subtitle, axis labels, legend, grid where appropriate
+7. CRITICAL — DISTINCT COLORS: Assign a unique, visually distinct color to every
+   slice/bar/element. NEVER use a single repeated color. Use these approaches:
+     - Pie charts:   n = len(data); colors = plt.cm.Set2.colors[:n] or
+                     import matplotlib.cm as cm; colors = [cm.tab20(i/n) for i in range(n)]
+                     then pass: plt.pie(..., colors=colors)
+     - Bar charts:   bars = ax.bar(...); colors = plt.cm.tab10.colors[:len(bars)]
+                     for bar, color in zip(bars, colors): bar.set_color(color)
+     - Seaborn:      use palette='husl' or palette='Set2' explicitly
+     - Plotly:       use color_discrete_sequence=px.colors.qualitative.Set2
+   Validate: if all colors are identical after generation, raise an error.
+8. Figure size: at minimum 10x7 inches
+9. Save with plt.savefig("{output_path}", dpi=150, bbox_inches='tight') or fig.write_image("{output_path}")
+10. Do NOT call plt.show()
+11. Handle NaN values gracefully
+12. For plotly: use fig.write_image(path) with kaleido; if kaleido unavailable, save as HTML with path.replace('.png','.html')
+13. Close figure after saving: plt.close()
+ 
+Return ONLY raw Python code — no markdown fences, no explanations."""
+ 
+        resp = client.chat.completions.create(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+        )
+        code = sanitize_code(resp.choices[0].message.content.strip())
+        # STORE in state (not passed via CrewAI context to avoid truncation)
+        state.generated_code = code
+        # PRINT CODE CLEARLY
+        chart_index = int(Path(output_path).stem.split("_")[-1]) if "_" in output_path else "?"
+        print_code_block(code, chart_index)
+        return f"Code generated and stored in state. {len(code.splitlines())} lines. Ready to execute."
+ 
+ 
+class CodeExecutionTool(BaseTool):
+    name: str = "code_execution_tool"
+    description: str = "Executes the Python code stored in state and validates the output chart."
+    args_schema: type[BaseModel] = ExecInput
+ 
+    def _run(self, output_path: str) -> str:
+        # READ CODE FROM STATE (not from CrewAI context)
+        code = state.generated_code
+        if not code:
+            return json.dumps({"success": False, "message": "No generated code found in state."})
+        success, message = run_code_safely(code, output_path)
+        state.chart_path = output_path if success else ""
+        return json.dumps({"success": success, "message": message, "output_path": output_path})
+ 
+ 
+# ─── UPDATED: ChartReviewTool now cross-checks chart values against dataset ───
+class ChartReviewTool(BaseTool):
+    name: str = "chart_review_tool"
+    description: str = (
+        "Uses GPT-4o Vision to visually review a chart for quality, accuracy, "
+        "and whether the displayed values match the actual dataset statistics."
+    )
+    args_schema: type[BaseModel] = ReviewInput
+ 
+    def _run(self, chart_path: str, user_request: str, profile_json: str = "") -> str:
+        if not chart_path or not os.path.exists(chart_path):
+            return json.dumps({
+                "approved": False, "score": 0,
+                "feedback": "Chart file does not exist.",
+                "issues": ["missing_file"],
+            })
+ 
+        # Use profile from state if not explicitly passed
+        if not profile_json and state.profile_json:
+            profile_json = state.profile_json
+ 
+        img_b64 = encode_image_base64(chart_path)
+ 
+        # Build data accuracy section from profile
+        data_accuracy_section = ""
+        if profile_json:
+            try:
+                profile = json.loads(profile_json)
+                numeric_stats = profile.get("numeric_stats", {})
+                top_values = profile.get("top_values", {})
+                sample_rows = profile.get("sample_rows", [])
+                data_accuracy_section = f"""
+--- DATA ACCURACY VERIFICATION ---
+Use the following actual dataset statistics to cross-check what is displayed in the chart.
+Flag any mismatch between chart values/labels and the real data below.
+ 
+Numeric column statistics (mean, std, min, max):
+{json.dumps(numeric_stats, indent=2, default=str)}
+ 
+Top categorical values (actual counts/frequencies):
+{json.dumps(top_values, indent=2, default=str)}
+ 
+Sample rows from the dataset:
+{json.dumps(sample_rows, indent=2, default=str)}
+ 
+Check:
+- Are the category labels in the chart present in the actual data?
+- Do proportions / bar heights / values look consistent with the stats above?
+- Are there any labels, numbers, or groupings that appear fabricated or inconsistent?
+- Does the chart accurately represent the column(s) requested by the user?
+---"""
+            except Exception:
+                data_accuracy_section = "\n(Profile data could not be parsed for accuracy check.)\n"
+ 
+        prompt = f"""You are a professional data visualization QA reviewer with expertise in
+both visual design AND data accuracy verification.
+ 
+The user requested: "{user_request}"
+{data_accuracy_section}
+ 
+Review the chart image carefully and respond with ONLY valid JSON (no markdown, no explanation):
+{{
+  "approved": <true|false>,
+  "score": <0-10>,
+  "feedback": "<specific, actionable improvement suggestions>",
+  "issues": ["<issue1>", "<issue2>"],
+  "chart_type_correct": <true|false>,
+  "has_title": <true|false>,
+  "has_labels": <true|false>,
+  "readable": <true|false>,
+  "answers_request": <true|false>,
+  "colors_distinct": <true|false>,
+  "data_accurate": <true|false>,
+  "data_accuracy_notes": "<describe any values, labels, or proportions in the chart that appear wrong, missing, or inconsistent with the actual dataset statistics provided above>"
+}}
+ 
+Approval rules — approve (true) ONLY when ALL of the following are true:
+  1. score >= 7
+  2. No critical issues (blank chart, wrong chart type, missing axis labels)
+  3. colors_distinct is true — every slice/bar/element has a visually different color
+  4. data_accurate is true — chart values and labels are consistent with the real dataset
+  5. answers_request is true — the chart actually answers what the user asked for"""
+ 
+        resp = client.chat.completions.create(
+            model="gpt-4o",
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {
+                        "url": f"data:image/png;base64,{img_b64}",
+                        "detail": "high"
+                    }},
+                ],
+            }],
+            temperature=0.1,
+        )
+        raw = resp.choices[0].message.content.strip()
+        review = extract_json(raw)
+ 
+        # Log data accuracy result clearly
+        data_accurate = review.get("data_accurate", "unknown")
+        accuracy_notes = review.get("data_accuracy_notes", "")
+        colors_distinct = review.get("colors_distinct", "unknown")
+        print(f"  🎨 Colors distinct   : {colors_distinct}")
+        print(f"  📐 Data accurate     : {data_accurate}")
+        if accuracy_notes:
+            print(f"  📝 Accuracy notes    : {accuracy_notes[:200]}")
+ 
+        state.review_feedback = review.get("feedback", "")
+        return json.dumps(review)
+ 
+ 
+# ─── Agent Definitions ─────────────────────────────────────────────────────────
+ 
+def build_agents():
+    profiler = Agent(
+        role="Data Profiling Specialist",
+        goal="Analyze CSV datasets and extract comprehensive structural and statistical profiles.",
+        backstory=(
+            "You are an expert data scientist who rapidly assesses any dataset, "
+            "identifying data types, distributions, anomalies, and relevant columns."
+        ),
+        tools=[DataProfilingTool()],
+        verbose=False,
+        allow_delegation=False,
+        llm="gpt-4o",
+    )
+ 
+    planner = Agent(
+        role="Visualization Strategy Architect",
+        goal="Choose the optimal, varied chart type and design for each user data request.",
+        backstory=(
+            "You are a senior BI consultant who has designed thousands of dashboards. "
+            "You always vary chart types across a report to keep the audience engaged."
+        ),
+        tools=[ChartPlanningTool()],
+        verbose=False,
+        allow_delegation=False,
+        llm="gpt-4o",
+    )
+ 
+    coder = Agent(
+        role="Python Visualization Engineer",
+        goal=(
+            "Write complete, executable Python code to produce beautiful, publication-quality charts. "
+            "Every chart must use a distinct color per element — never a single repeated color."
+        ),
+        backstory=(
+            "You are a Python expert specializing in Matplotlib, Seaborn, and Plotly. "
+            "You write clean, error-free code with proper labels, colors, and formatting. "
+            "You always explicitly pass a color list to ensure visually distinct elements."
+        ),
+        tools=[CodeGenerationTool()],
+        verbose=True,
+        allow_delegation=False,
+        llm="gpt-4o",
+    )
+ 
+    executor = Agent(
+        role="Code Execution & Validation Specialist",
+        goal="Execute visualization code and verify charts are correctly generated.",
+        backstory=(
+            "You are a DevOps engineer who runs code safely, catches errors, "
+            "and validates output files to ensure quality."
+        ),
+        tools=[CodeExecutionTool()],
+        verbose=False,
+        allow_delegation=False,
+        llm="gpt-4o",
+    )
+ 
+    reviewer = Agent(
+        role="AI Visual Quality Assurance Analyst",
+        goal=(
+            "Inspect charts and ensure they are readable, accurate, and answer the user's request. "
+            "Verify that chart values and labels match the actual dataset statistics. "
+            "Reject any chart where all elements share the same color."
+        ),
+        backstory=(
+            "You are a visual analytics expert who judges charts by readability, "
+            "accuracy, aesthetic quality, data fidelity, and whether they answer the user's question. "
+            "You cross-reference chart values against the real dataset profile to catch fabricated "
+            "or incorrect data representations."
+        ),
+        tools=[ChartReviewTool()],
+        verbose=False,
+        allow_delegation=False,
+        llm="gpt-4o",
+    )
+    return profiler, planner, coder, executor, reviewer
+ 
+ 
+# ─── Task Factory ──────────────────────────────────────────────────────────────
+ 
+def build_tasks(profiler, planner, coder, executor, reviewer,
+                user_request: str, output_path: str, feedback: str = ""):
+ 
+    profile_task = Task(
+        description=(
+            f"Profile the CSV at '{state.csv_path}' for the request: '{user_request}'. "
+            f"Call data_profiling_tool with csv_path='{state.csv_path}'. "
+            f"If the profile is already cached, the tool returns it instantly."
+        ),
+        expected_output="A JSON string containing the complete dataset profile.",
+        agent=profiler,
+    )
+ 
+    plan_task = Task(
+        description=(
+            f"Plan the best chart for: '{user_request}'. "
+            f"Call chart_planning_tool with user_request='{user_request}'. "
+            f"The tool reads the profile from state automatically and enforces chart-type variety."
+        ),
+        expected_output="A JSON string with the complete chart plan.",
+        agent=planner,
+        context=[profile_task],
+    )
+ 
+    code_task = Task(
+        description=(
+            f"Generate Python visualization code for the chart plan now stored in state. "
+            f"Call code_generation_tool with output_path='{output_path}' and feedback='{feedback}'. "
+            f"The tool prints the full code to the terminal automatically. "
+            f"IMPORTANT: The generated code MUST assign a distinct color to every chart element "
+            f"(slice/bar/line). Never allow a single color for all elements."
+        ),
+        expected_output="A confirmation message that code was generated and stored in state.",
+        agent=coder,
+        context=[plan_task],
+    )
+ 
+    exec_task = Task(
+        description=(
+            f"Execute the Python code stored in state.generated_code. "
+            f"Call code_execution_tool with output_path='{output_path}'. "
+            f"Return the JSON result with success/failure status."
+        ),
+        expected_output="JSON with success status and message.",
+        agent=executor,
+        context=[code_task],
+    )
+ 
+    review_task = Task(
+        description=(
+            f"Visually review the chart at '{output_path}' against the user request: '{user_request}'. "
+            f"Call chart_review_tool with: "
+            f"  chart_path='{output_path}', "
+            f"  user_request='{user_request}', "
+            f"  profile_json=the dataset profile JSON string (read from state). "
+            f"The reviewer MUST: "
+            f"  1. Verify that every chart element (slice/bar/line) has a DISTINCT color. "
+            f"     If colors_distinct=false, set approved=false and request a color fix. "
+            f"  2. Cross-check all chart values, labels, and proportions against the actual "
+            f"     dataset statistics in the profile. Flag any discrepancy as data_accurate=false. "
+            f"  3. Only approve if score>=7, colors_distinct=true, data_accurate=true, "
+            f"     and the chart answers the user's request. "
+            f"Return review JSON with approved, score, feedback, colors_distinct, "
+            f"data_accurate, and data_accuracy_notes."
+        ),
+        expected_output=(
+            "JSON with review results including approved, score, feedback, "
+            "colors_distinct, data_accurate, and data_accuracy_notes."
+        ),
+        agent=reviewer,
+        context=[exec_task],
+    )
+ 
+    return [profile_task, plan_task, code_task, exec_task, review_task]
+ 
+ 
+# ─── Main Orchestrator ─────────────────────────────────────────────────────────
+ 
+def process_chart_request(
+    profiler, planner, coder, executor, reviewer,
+    user_request: str,
+    chart_index: int
+) -> dict:
+    """Run the full multi-agent pipeline for a single chart request."""
+    output_path = str(OUTPUT_DIR / f"chart_{chart_index}.png")
+    print(f"\n{'='*60}")
+    print(f"📊 Chart {chart_index}: {user_request}")
+    print(f"{'='*60}")
+    feedback = ""
+    final_result = {"request": user_request, "status": "failed", "path": None, "review": None}
+ 
+    for attempt in range(1, MAX_RETRY_ROUNDS + 1):
+        print(f"\n🔄 Attempt {attempt}/{MAX_RETRY_ROUNDS}")
+        tasks = build_tasks(
+            profiler, planner, coder, executor, reviewer,
+            user_request, output_path, feedback
+        )
+        crew = Crew(
+            agents=[profiler, planner, coder, executor, reviewer],
+            tasks=tasks,
+            process=Process.sequential,
+            verbose=False,
+        )
+        try:
+            result = crew.kickoff()
+        except Exception as e:
+            print(f"❌ Crew error: {e}")
+            traceback.print_exc()
+            continue
+ 
+        raw_output = str(result.raw if hasattr(result, "raw") else result)
+        review_json = extract_json(raw_output)
+        approved = review_json.get("approved", False)
+        score = review_json.get("score", 0)
+        colors_distinct = review_json.get("colors_distinct", "unknown")
+        data_accurate = review_json.get("data_accurate", "unknown")
+        feedback_parts = [review_json.get("feedback", "")]
+        if not colors_distinct:
+            feedback_parts.append(
+                "CRITICAL: All chart elements use the same color. "
+                "You MUST assign a unique color to every slice/bar/element explicitly."
+            )
+        if not data_accurate:
+            accuracy_notes = review_json.get("data_accuracy_notes", "")
+            feedback_parts.append(
+                f"CRITICAL: Chart values do not match the dataset. {accuracy_notes}"
+            )
+        feedback = " | ".join(p for p in feedback_parts if p)
+ 
+        print(
+            f"\n{'✅' if approved else '⚠️ '} Review Score: {score}/10  "
+            f"| Colors distinct: {colors_distinct}  "
+            f"| Data accurate: {data_accurate}  "
+            f"| {feedback[:100]}"
+        )
+ 
+        if approved and os.path.exists(output_path) and not is_blank_chart(output_path):
+            final_result = {
+                "request": user_request,
+                "status": "success",
+                "path": output_path,
+                "review": review_json,
+                "attempts": attempt,
+            }
+            print(f"✅ Chart {chart_index} APPROVED after {attempt} attempt(s)!")
+            break
+        else:
+            print(f"🔧 Not approved — retrying with feedback...")
+ 
+    if final_result["status"] == "failed":
+        if os.path.exists(output_path) and not is_blank_chart(output_path):
+            final_result.update({"status": "partial", "path": output_path, "review": review_json})
+            print(f"⚠️  Chart {chart_index} saved but not fully approved (partial).")
+        else:
+            print(f"❌ Chart {chart_index} FAILED after {MAX_RETRY_ROUNDS} attempts.")
+ 
+    return final_result
+ 
+ 
+def validate_csv(csv_path: str) -> bool:
+    if not os.path.exists(csv_path):
+        print(f"❌ File not found: {csv_path}")
+        return False
+    if not csv_path.lower().endswith(".csv"):
+        print(f"❌ Not a CSV file: {csv_path}")
+        return False
+    try:
+        df = pd.read_csv(csv_path, nrows=50, encoding_errors="replace")
+        if df.empty:
+            print("❌ CSV file is empty.")
+            return False
+    except Exception as e:
+        print(f"❌ Failed to read CSV: {e}")
+        return False
+    return True
+ 
+ 
+def run_visualization_agent(csv_path: str, chart_requests: list[str]):
+    """Main entry point."""
+    print("\n" + "="*60)
+    print("🤖 Autonomous AI Data Visualization Agent")
+    print("="*60)
+    if not OPENAI_API_KEY:
+        print("❌ OPENAI_API_KEY not set in environment.")
+        sys.exit(1)
+    if not validate_csv(csv_path):
+        sys.exit(1)
+ 
+    state.csv_path = csv_path
+    state.used_chart_types = []     # reset rotation tracker for this run
+ 
+    print(f"📁 Dataset  : {csv_path}")
+    print(f"📋 Requests : {len(chart_requests)}")
+    print(f"💾 Output   : {OUTPUT_DIR}/")
+ 
+    # Build agents ONCE for the whole session
+    profiler, planner, coder, executor, reviewer = build_agents()
+ 
+    # Profile ONCE up-front to warm the cache
+    print("\n⚡ Pre-loading dataset profile...")
+    profiling_tool = DataProfilingTool()
+    profiling_tool._run(csv_path=csv_path)
+    print(f"   Columns : {state.profile.get('columns', [])}")
+    print(f"   Shape   : {state.profile.get('shape', [])}")
+    print(f"   Numeric : {state.profile.get('numeric_columns', [])}")
+    print(f"   Categ.  : {state.profile.get('categorical_columns', [])}")
+ 
+    all_results = []
+    for i, request in enumerate(chart_requests, start=1):
+        request = request.strip()
+        if not request:
+            print(f"⏭️  Skipping empty request #{i}")
+            all_results.append({"request": request, "status": "skipped"})
+            continue
+        result = process_chart_request(
+            profiler, planner, coder, executor, reviewer,
+            request, i
+        )
+        all_results.append(result)
+ 
+    # Final Summary
+    print("\n" + "="*60)
+    print("📊 EXECUTION SUMMARY")
+    print("="*60)
+    counts = {s: sum(1 for r in all_results if r.get("status") == s)
+              for s in ("success", "partial", "failed", "skipped")}
+    icons = {"success": "✅", "partial": "⚠️ ", "failed": "❌", "skipped": "⏭️ "}
+    for r in all_results:
+        icon = icons.get(r.get("status", "failed"), "?")
+        print(f"{icon} [{r.get('status','?').upper():8}] {r.get('request','')[:60]}")
+        if r.get("path"):
+            print(f"            📁 {r['path']}")
+        review = r.get("review") or {}
+        if review:
+            print(
+                f"            🎨 Colors distinct: {review.get('colors_distinct', 'N/A')}  "
+                f"| 📐 Data accurate: {review.get('data_accurate', 'N/A')}  "
+                f"| ⭐ Score: {review.get('score', 'N/A')}/10"
+            )
+    print(f"\n{'─'*60}")
+    print(f"✅ Successful : {counts['success']}")
+    print(f"⚠️  Partial    : {counts['partial']}")
+    print(f"❌ Failed     : {counts['failed']}")
+    print(f"⏭️  Skipped    : {counts['skipped']}")
+    print(f"📊 Chart types used: {state.used_chart_types}")
+    print(f"📁 Charts saved in : {OUTPUT_DIR}/")
+    print("="*60)
+    return all_results
+ 
+ 
+# ─── CLI Entry Point ───────────────────────────────────────────────────────────
+ 
+if __name__ == "__main__":
+    print("\n🤖 Autonomous AI Data Visualization Agent")
+    print("─" * 50)
+    csv_path = input("Enter CSV file path: ").strip().strip('"').strip("'")
+    print("\nEnter chart requests (one per line). Empty line to finish:")
+    requests = []
+    while True:
+        line = input(f"  Request {len(requests)+1}: ").strip()
+        if not line:
+            if requests:
+                break
+            print("  Please enter at least one request.")
+        else:
+            requests.append(line)
+    run_visualization_agent(csv_path, requests)
+ 
+
+
+
