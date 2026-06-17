@@ -303,6 +303,65 @@ class DataValidationTool(BaseTool):
                     f"Nothing to compare or distribute."
                 )
 
+        # Rule 7: request asks for data that doesn't exist in the dataset
+        # Only run this check if the basic structural checks passed (no point checking
+        # relevance if the data is already broken for other reasons)
+        if not issues:
+            try:
+                relevance_prompt = f"""A user wants to generate a chart with this request:
+"{user_request}"
+
+The dataset has these columns: {profile.get('columns', [])}
+
+Sample column values:
+- Numeric columns: {profile.get('numeric_columns', [])}
+- Categorical columns: {profile.get('categorical_columns', [])}
+- Sample rows: {json.dumps(profile.get('sample_rows', [])[:2], default=str)}
+
+Question: Does this dataset contain the information needed to answer the user's request?
+
+Be STRICT. Examples of mismatches:
+- User asks about "location", "city", "country", "region", "geography" → dataset has no such column → NOT relevant
+- User asks about "date", "time", "year", "month", "trend over time" → dataset has no date/time column → NOT relevant
+- User asks about "age", "gender", "salary" → dataset has no such column → NOT relevant
+- User asks about "top artists by followers" → dataset has "followers" column → IS relevant
+- User asks about "genre distribution" → dataset has "main_genre" column → IS relevant
+
+Respond ONLY with valid JSON (no markdown):
+{{
+  "relevant": <true|false>,
+  "reason": "<one clear sentence explaining why the request matches or doesn't match the available columns>",
+  "suggested_alternative": "<if not relevant, suggest what CAN be charted from the available columns, else empty string>"
+}}"""
+
+                rel_resp = client.chat.completions.create(
+                    model="gpt-4o",
+                    messages=[{"role": "user", "content": relevance_prompt}],
+                    temperature=0.1,
+                )
+                rel_raw = rel_resp.choices[0].message.content.strip()
+                rel = extract_json(rel_raw)
+
+                if isinstance(rel.get("relevant"), str):
+                    rel["relevant"] = rel["relevant"].lower() == "true"
+
+                if not rel.get("relevant", True):
+                    reason = rel.get("reason", "Request does not match available columns.")
+                    suggestion = rel.get("suggested_alternative", "")
+                    issue_msg = f"Request cannot be answered with this dataset: {reason}"
+                    if suggestion:
+                        issue_msg += f" You could instead chart: {suggestion}"
+                    issues.append(issue_msg)
+                    print(f"  ⛔ Request relevance check FAILED: {reason}")
+                    if suggestion:
+                        print(f"     💡 Suggestion: {suggestion}")
+                else:
+                    print(f"  ✅ Request relevance check passed: {rel.get('reason', 'columns match request.')}")
+
+            except Exception as e:
+                # If the relevance check itself fails, don't block chart generation
+                print(f"  ⚠️  Relevance check error (non-blocking): {e}")
+
         # ── Build a human-readable data summary ───────────────────────────────
         summary_lines = [
             f"Shape      : {n_rows:,} rows × {n_cols} columns",
@@ -553,7 +612,7 @@ class ChartReviewTool(BaseTool):
 
         img_b64 = encode_image_base64(chart_path)
 
-        prompt = f"""You are a data visualization QA reviewer. Be PRACTICAL and LENIENT.
+        prompt = f"""You are a data visualization QA reviewer.
 
 The user requested: "{user_request}"
 
@@ -573,17 +632,30 @@ Review the chart image and respond with ONLY valid JSON (no markdown, no explana
   "data_accuracy_notes": ""
 }}
 
-Scoring guidance (be generous — real charts rarely score below 6):
+Scoring guidance:
 - 9-10: Excellent. Directly answers request, clear labels, good colors, clean layout.
 - 7-8:  Good. Answers request, minor cosmetic issues only.
 - 5-6:  Acceptable. Chart exists and shows relevant data, even if not perfectly labeled.
 - Below 5: Only for truly broken charts (blank, wrong data, completely wrong chart type).
 
-Approval rule: set approved=true when score >= 6 AND the chart is not blank AND it shows data related to the request.
+STRICT rules — apply these carefully:
+
+answers_request: Set this to FALSE if the chart does NOT directly answer what the user asked for.
+  Examples of answers_request=FALSE:
+  - User asked about "location" or "city" or "country" but chart shows genres or popularity
+  - User asked about "salary" but chart shows age distribution
+  - User asked about "trend over time" but chart shows a static bar chart of categories
+  - The chart title or axes describe something completely different from the request
+  Be honest — if the chart answers a DIFFERENT question than what was asked, set answers_request=false.
+
+Approval rule: set approved=true ONLY when ALL of these are true:
+  1. score >= 6
+  2. answers_request = true  ← REQUIRED. A chart that answers the wrong question is NEVER approved.
+  3. The chart is not blank
+
 Be lenient on title wording, subtitle phrasing, and exact label formatting — these are minor.
 Only set colors_distinct=false if ALL elements are literally the same hex color.
-Only set data_accurate=false if you can see numbers that are clearly impossible given the data context.
-Only set answers_request=false if the chart shows completely unrelated data."""
+Only set data_accurate=false if you can see numbers that are clearly impossible given the data context."""
 
         try:
             resp = client.chat.completions.create(
@@ -931,7 +1003,15 @@ def process_chart_request(
         colors_distinct = review_json.get("colors_distinct", "unknown")
         data_accurate   = review_json.get("data_accurate", "unknown")
 
+        answers_request = review_json.get("answers_request", "unknown")
+
         feedback_parts = [review_json.get("feedback", "")]
+        if answers_request is False:
+            feedback_parts.append(
+                f"CRITICAL: The chart does NOT answer the user's request '{user_request}'. "
+                f"Re-read the request carefully and pick columns that directly answer it. "
+                f"Do not substitute a different question."
+            )
         if colors_distinct is False:
             feedback_parts.append(
                 "CRITICAL: All chart elements use the same color. "
@@ -944,6 +1024,7 @@ def process_chart_request(
 
         print(
             f"\n{'✅' if approved else '⚠️ '} Review Score: {score}/10  "
+            f"| Answers request: {answers_request}  "
             f"| Colors distinct: {colors_distinct}  "
             f"| Data accurate: {data_accurate}  "
             f"| {feedback[:100]}"

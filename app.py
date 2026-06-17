@@ -799,9 +799,9 @@ with tab_results:
                 # ── QC badges (only for non-skipped) ──────────────────────────
                 if review and status != "skipped":
                     checks = [
+                        ("Answers request", review.get("answers_request")),
                         ("Colors distinct", review.get("colors_distinct")),
                         ("Data accurate",   review.get("data_accurate")),
-                        ("Answers request", review.get("answers_request")),
                         ("Has title",       review.get("has_title")),
                         ("Readable",        review.get("readable")),
                     ]
