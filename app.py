@@ -195,7 +195,6 @@ html, body, [data-testid="stAppViewContainer"] {
 </style>
 """, unsafe_allow_html=True)
 
-
 # ── Session state ──────────────────────────────────────────────────────────────
 defaults = {
     "results": [],
@@ -207,7 +206,6 @@ defaults = {
 for k, v in defaults.items():
     if k not in st.session_state:
         st.session_state[k] = v
-
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 def resolve_bool(v):
@@ -260,11 +258,12 @@ def section_label(text):
 def pipeline_strip(active_step=None, done_steps=None):
     steps = [
         ("01", "Profile",  "Reads & profiles the CSV dataset"),
-        ("02", "Validate", "Checks if data is chartable"),          # NEW step
+        ("02", "Validate", "Checks if the request matches available data"),
         ("03", "Plan",     "Selects chart type & columns"),
-        ("04", "Code",     "Writes Python visualization code"),
-        ("05", "Execute",  "Runs code & saves the PNG"),
-        ("06", "Review",   "GPT-4o Vision checks quality"),
+        ("04", "Finalize", "Calculates the final answer spec"),
+        ("05", "Code",     "Writes Python visualization code"),
+        ("06", "Execute",  "Runs code & saves the PNG"),
+        ("07", "Review",   "GPT-4o Vision checks quality"),
     ]
     done_steps = done_steps or []
     html = (
@@ -294,7 +293,6 @@ def pipeline_strip(active_step=None, done_steps=None):
     html += "</div>"
     return html
 
-
 # ── HEADER ────────────────────────────────────────────────────────────────────
 header_html = """
 <link href=https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap rel="stylesheet">
@@ -322,8 +320,9 @@ header_html = """
       </h1>
       <p style="font-family:'IBM Plex Sans',sans-serif;font-size:14px;color:#71717A;
                 line-height:1.7;margin:0;max-width:480px;">
-        Six specialized AI agents handle analysis, validation, chart selection, code generation,
-        execution, and visual QA — automatically.
+        Seven specialized AI agents handle analysis, validation, chart selection, answer finalization, code generation,
+        execution, and visual QA — automatically. If your request doesn't match the data, you'll get a clear explanation
+        instead of a misleading chart.
       </p>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:4px;">
@@ -337,14 +336,15 @@ header_html = """
                    background:#FFF7F0;border:1px solid #FDBA74;border-radius:4px;padding:4px 10px;">Auto-Retry</span>
       <span style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#7C3AED;
                    background:#F5F3FF;border:1px solid #DDD6FE;border-radius:4px;padding:4px 10px;">Data Validation</span>
+      <span style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#DC2626;
+                   background:#FEF2F2;border:1px solid #FECACA;border-radius:4px;padding:4px 10px;">Strict Skip</span>
     </div>
   </div>
 </div>
 """
-components.html(header_html, height=230, scrolling=False)
+components.html(header_html, height=240, scrolling=False)
 
 tab_setup, tab_results, tab_log = st.tabs(["Setup", "Results", "Log"])
-
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB 1 — SETUP
@@ -435,7 +435,9 @@ with tab_setup:
                 '<div style="font-family:sans-serif;font-size:13px;color:#71717A;'
                 'margin-bottom:16px;line-height:1.65;">'
                 'Describe each chart in plain English. The agents figure out columns, '
-                'aggregation, and chart type automatically.</div>',
+                'aggregation, and chart type automatically. If your request doesn\'t '
+                'match the available data, you\'ll see a clear explanation of what\'s missing '
+                'instead of a misleading chart.</div>',
                 unsafe_allow_html=True
             )
             reqs = st.session_state.requests_input
@@ -451,7 +453,7 @@ with tab_setup:
                 with c_inp:
                     v = st.text_input(
                         f"req_{i}", value=req,
-                        placeholder="e.g. Which major uses AI tools the most?",
+                        placeholder="e.g. Top 10 artists by follower count",
                         label_visibility="collapsed", key=f"ri_{i}",
                     )
                     updated.append(v)
@@ -545,8 +547,8 @@ with tab_setup:
             fresh_state.csv_path = csv_path
             am.state = fresh_state
 
-            # Build agents — now returns 6 (includes validator)
-            profiler, validator, planner, coder, executor, reviewer = am.build_agents()
+            # Build agents
+            profiler, validator, planner, finalizer, coder, executor, reviewer = am.build_agents()
 
             pt = am.DataProfilingTool()
             pt._run(csv_path=csv_path)
@@ -581,14 +583,17 @@ with tab_setup:
 
                 st.session_state.log_lines.append(f"\n[chart {i+1}] {req}")
 
-                # Pass validator to process_chart_request
+                def _on_progress(step):
+                    pipeline_ph.markdown(pipeline_strip(active_step=step), unsafe_allow_html=True)
+
                 res = am.process_chart_request(
-                    profiler, validator, planner, coder, executor, reviewer, req, i+1
+                    profiler, validator, planner, finalizer, coder, executor, reviewer, req, i+1,
+                    progress_callback=_on_progress
                 )
                 all_res.append(res)
 
                 if res["status"] == "skipped":
-                    sc_txt = " · skipped (unchartable data)"
+                    sc_txt = " · skipped (data not available)"
                     st.session_state.log_lines.append(
                         f"  → SKIPPED  — {res.get('skip_reason', '')[:80]}"
                     )
@@ -601,7 +606,7 @@ with tab_setup:
                     st.session_state.log_lines.append(f"  → {res['status'].upper()}{sc_txt}")
 
                 pipeline_ph.markdown(
-                    pipeline_strip(done_steps=[0,1,2,3,4,5]), unsafe_allow_html=True
+                    pipeline_strip(done_steps=[0,1,2,3,4,5,6]), unsafe_allow_html=True
                 )
 
                 rows_html = ""
@@ -609,10 +614,14 @@ with tab_setup:
                     if r["status"] == "skipped":
                         sc   = "#71717A"
                         icon = "⛔"
-                        scr  = " · unchartable"
+                        scr  = " · data not available"
                     else:
                         sc   = {"success":"#16A34A","failed":"#DC2626","partial":"#D97706"}.get(r["status"],"#71717A")
-                        scr  = f" · {r['review']['score']}/10" if r.get("review") and r["review"].get("score") is not None else ""
+                        scr  = (
+                            f" · {r['review']['score']}/10"
+                            if r.get("review") and r["review"].get("score") is not None
+                            else ""
+                        )
                         icon = {"success":"✓","partial":"~","failed":"✕"}.get(r["status"],"·")
                     rows_html += (
                         f'<div style="display:flex;align-items:center;gap:10px;padding:9px 13px;'
@@ -663,11 +672,11 @@ with tab_setup:
             ok  = sn == chartable_total and chartable_total > 0
             col = "#16A34A" if ok else "#D97706"
             if sk > 0 and sn == 0:
-                msg = f"All {tn} request(s) had unchartable data — see data summaries in Results."
+                msg = f"All {tn} request(s) could not be charted — see skip reasons in Results."
             elif sk > 0:
-                msg = f"{sn} of {chartable_total} charts succeeded · {sk} skipped (unchartable data)."
+                msg = f"{sn} of {chartable_total} charts succeeded · {sk} skipped (data not available)."
             elif ok:
-                msg = f"All {tn} chart{'s' if tn != 1 else ''} generated!"
+                msg = f"All {tn} chart{'s' if tn != 1 else ''} generated successfully!"
             else:
                 msg = f"{sn} of {tn} charts succeeded."
             completion_ph.markdown(
@@ -678,7 +687,6 @@ with tab_setup:
                 f'Switch to the Results tab →</div></div>',
                 unsafe_allow_html=True
             )
-
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB 2 — RESULTS
@@ -714,7 +722,7 @@ with tab_results:
                 unsafe_allow_html=True
             )
 
-        # Metric cards — 5 columns now (added Skipped)
+        # Metric cards — 5 columns (reframed removed)
         m1, m2, m3, m4, m5 = st.columns(5)
         with m1:
             st.markdown(metric_card_html(sn, "Succeeded", "#16A34A", "#F0FDF4"), unsafe_allow_html=True)
@@ -754,27 +762,29 @@ with tab_results:
                     if result.get("attempts"):
                         st.caption(f"{result['attempts']} attempt(s)")
 
-                # ── SKIPPED: show data summary instead of chart ────────────────
+                # ── SKIPPED: show clear "no data" explanation ──────────────────
                 if status == "skipped":
                     skip_reason = result.get("skip_reason", "Unknown reason.")
-                    summary     = result.get("summary", "")
+                    import html as _html
+                    skip_reason_escaped = _html.escape(skip_reason)
+                    # Split on " | " to show each issue on its own line
+                    reasons = [r.strip() for r in skip_reason.split(" | ") if r.strip()]
+                    reasons_html = "".join(
+                        f'<div style="margin-bottom:5px;">• {_html.escape(r)}</div>'
+                        for r in reasons
+                    )
                     st.markdown(
-                        f'<div style="margin-top:12px;padding:14px 18px;background:#F5F3FF;'
+                        f'<div style="margin-top:12px;padding:16px 20px;background:#F5F3FF;'
                         f'border:1.5px solid #DDD6FE;border-left:3px solid #7C3AED;'
                         f'border-radius:8px;">'
                         f'<div style="font-family:monospace;font-size:11px;font-weight:700;'
-                        f'color:#7C3AED;margin-bottom:6px;letter-spacing:0.06em;">'
-                        f'⛔ &nbsp;CHART NOT GENERATED</div>'
-                        f'<div style="font-family:monospace;font-size:11px;color:#DC2626;'
-                        f'margin-bottom:12px;line-height:1.7;">'
-                        f'{skip_reason}</div>'
-                        f'<div style="font-family:monospace;font-size:10px;font-weight:600;'
-                        f'color:#71717A;letter-spacing:0.1em;text-transform:uppercase;'
-                        f'margin-bottom:8px;">Data Summary</div>'
-                        f'<pre style="font-family:\'IBM Plex Mono\',monospace;font-size:11px;'
-                        f'color:#52525B;background:#FFFFFF;padding:14px 16px;border-radius:6px;'
-                        f'white-space:pre-wrap;border:1px solid #E4E4E7;line-height:1.8;margin:0;">'
-                        f'{summary}</pre>'
+                        f'color:#7C3AED;margin-bottom:10px;letter-spacing:0.06em;">'
+                        f'⛔ &nbsp;CHART NOT GENERATED — DATA NOT AVAILABLE</div>'
+                        f'<div style="font-family:monospace;font-size:11px;color:#52525B;'
+                        f'line-height:1.8;">{reasons_html}</div>'
+                        f'<div style="margin-top:12px;padding-top:10px;border-top:1px solid #DDD6FE;'
+                        f'font-family:monospace;font-size:10px;color:#A1A1AA;">'
+                        f'Tip: Check the available columns shown in the Setup tab and adjust your request.</div>'
                         f'</div>',
                         unsafe_allow_html=True
                     )
@@ -813,7 +823,6 @@ with tab_results:
                             f'{chips}</div>',
                             unsafe_allow_html=True
                         )
-
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB 3 — LOG

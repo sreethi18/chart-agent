@@ -49,8 +49,9 @@ class AgentState:
         self.profile: dict = {}
         self.profile_json: str = ""
         self.profile_ready: bool = False
-        self.validation_result: dict = {}      # NEW: stores chartability check
+        self.validation_result: dict = {}
         self.chart_plan: dict = {}
+        self.finalized_answer: dict = {}
         self.generated_code: str = ""
         self.chart_path: str = ""
         self.review_feedback: str = ""
@@ -147,6 +148,10 @@ class PlanInput(BaseModel):
     user_request: str = Field(..., description="The user's chart request")
     avoid_chart_types: str = Field(default="", description="Comma-separated chart types already used")
 
+class FinalizeInput(BaseModel):
+    user_request: str = Field(..., description="The user's chart request")
+    feedback: str = Field(default="", description="Reviewer feedback from prior run")
+
 class CodeGenInput(BaseModel):
     output_path: str = Field(..., description="Where to save the PNG")
     feedback: str = Field(default="", description="Reviewer feedback from prior run")
@@ -219,14 +224,13 @@ class DataProfilingTool(BaseTool):
         except Exception as e:
             return json.dumps({"error": str(e)})
 
-
-# ─── NEW: Data Validation Tool ─────────────────────────────────────────────────
-
 class DataValidationTool(BaseTool):
     name: str = "data_validation_tool"
     description: str = (
-        "Checks whether the profiled dataset has enough data to generate a meaningful chart. "
-        "Returns chartable=true/false, a reason if not chartable, and a human-readable data summary."
+        "Checks whether the profiled dataset has enough data to generate a meaningful chart "
+        "for the user's specific request. Returns chartable=true/false, a reason if not chartable, "
+        "and a human-readable data summary. If the request does not match the available columns, "
+        "it is marked as NOT chartable — no reframing or alternative requests are generated."
     )
     args_schema: type[BaseModel] = ValidationInput
 
@@ -243,12 +247,12 @@ class DataValidationTool(BaseTool):
 
         shape = profile.get("shape", [0, 0])
         n_rows, n_cols = shape[0], shape[1]
-        numeric_cols   = profile.get("numeric_columns", [])
+        numeric_cols     = profile.get("numeric_columns", [])
         categorical_cols = profile.get("categorical_columns", [])
-        null_counts    = profile.get("null_counts", {})
-        stats          = profile.get("numeric_stats", {})
-        top_values     = profile.get("top_values", {})
-        cardinality    = profile.get("cardinality", {})
+        null_counts      = profile.get("null_counts", {})
+        stats            = profile.get("numeric_stats", {})
+        top_values       = profile.get("top_values", {})
+        cardinality      = profile.get("cardinality", {})
 
         issues = []
 
@@ -303,9 +307,7 @@ class DataValidationTool(BaseTool):
                     f"Nothing to compare or distribute."
                 )
 
-        # Rule 7: request asks for data that doesn't exist in the dataset
-        # Only run this check if the basic structural checks passed (no point checking
-        # relevance if the data is already broken for other reasons)
+        # Rule 7: request relevance check — only runs if structural checks passed
         if not issues:
             try:
                 relevance_prompt = f"""A user wants to generate a chart with this request:
@@ -318,20 +320,27 @@ Sample column values:
 - Categorical columns: {profile.get('categorical_columns', [])}
 - Sample rows: {json.dumps(profile.get('sample_rows', [])[:2], default=str)}
 
-Question: Does this dataset contain the information needed to answer the user's request?
+Question: Does this dataset contain the information needed to answer the user's EXACT request?
 
-Be STRICT. Examples of mismatches:
-- User asks about "location", "city", "country", "region", "geography" → dataset has no such column → NOT relevant
-- User asks about "date", "time", "year", "month", "trend over time" → dataset has no date/time column → NOT relevant
-- User asks about "age", "gender", "salary" → dataset has no such column → NOT relevant
-- User asks about "top artists by followers" → dataset has "followers" column → IS relevant
-- User asks about "genre distribution" → dataset has "main_genre" column → IS relevant
+Be STRICT. The user's request must be answerable using the actual columns present.
+Examples of mismatches (these should return relevant=false):
+- User asks about "location", "city", "country", "region", "geography" → dataset has no such column
+- User asks about "date", "time", "year", "month", "trend over time" → dataset has no date/time column
+- User asks about "age", "gender", "salary" → dataset has no such column
+- User asks "find artists performing near me" → dataset has no location or event data
+
+Examples of matches (these should return relevant=true):
+- User asks about "top artists by followers" → dataset has "followers" column
+- User asks about "genre distribution" → dataset has "main_genre" column
+
+IMPORTANT: Do NOT suggest alternative chart types or reframe the request.
+Only answer whether the data CAN or CANNOT answer what the user specifically asked for.
+Provide a clear reason explaining which column(s) are missing if not relevant.
 
 Respond ONLY with valid JSON (no markdown):
 {{
   "relevant": <true|false>,
-  "reason": "<one clear sentence explaining why the request matches or doesn't match the available columns>",
-  "suggested_alternative": "<if not relevant, suggest what CAN be charted from the available columns, else empty string>"
+  "reason": "<one clear sentence explaining why the request matches or does not match the available columns>"
 }}"""
 
                 rel_resp = client.chat.completions.create(
@@ -347,14 +356,10 @@ Respond ONLY with valid JSON (no markdown):
 
                 if not rel.get("relevant", True):
                     reason = rel.get("reason", "Request does not match available columns.")
-                    suggestion = rel.get("suggested_alternative", "")
-                    issue_msg = f"Request cannot be answered with this dataset: {reason}"
-                    if suggestion:
-                        issue_msg += f" You could instead chart: {suggestion}"
-                    issues.append(issue_msg)
                     print(f"  ⛔ Request relevance check FAILED: {reason}")
-                    if suggestion:
-                        print(f"     💡 Suggestion: {suggestion}")
+                    # Always skip — no reframing
+                    issues.append(f"Request cannot be answered with this dataset: {reason}")
+                    print(f"     ⛔ Skipping — data does not contain what the request needs.")
                 else:
                     print(f"  ✅ Request relevance check passed: {rel.get('reason', 'columns match request.')}")
 
@@ -362,7 +367,39 @@ Respond ONLY with valid JSON (no markdown):
                 # If the relevance check itself fails, don't block chart generation
                 print(f"  ⚠️  Relevance check error (non-blocking): {e}")
 
-        # ── Build a human-readable data summary ───────────────────────────────
+        # ── Build human-readable summary ───────────────────────────────────────
+        summary = self._build_summary(
+            n_rows, n_cols, numeric_cols, categorical_cols,
+            stats, top_values, profile
+        )
+
+        # ── Store and return ───────────────────────────────────────────────────
+        if issues:
+            result = {
+                "chartable": False,
+                "reason": " | ".join(issues),
+                "summary": summary,
+            }
+            print(f"  ⛔ Data NOT chartable:")
+            for issue in issues:
+                print(f"     — {issue}")
+        else:
+            result = {
+                "chartable": True,
+                "reason": "",
+                "summary": summary,
+            }
+            print(f"  ✅ Data validated — chartable ({n_rows:,} rows, "
+                  f"{len(numeric_cols)} numeric, {len(categorical_cols)} categorical cols).")
+
+        state.validation_result = result
+        return json.dumps(result)
+
+    @staticmethod
+    def _build_summary(
+        n_rows, n_cols, numeric_cols, categorical_cols,
+        stats, top_values, profile
+    ) -> str:
         summary_lines = [
             f"Shape      : {n_rows:,} rows × {n_cols} columns",
             f"Numeric    : {len(numeric_cols)} col(s) — {', '.join(numeric_cols[:8]) or 'none'}",
@@ -393,30 +430,7 @@ Respond ONLY with valid JSON (no markdown):
             for row in profile["sample_rows"]:
                 summary_lines.append(f"  {row}")
 
-        summary = "\n".join(summary_lines)
-
-        # ── Store and return ──────────────────────────────────────────────────
-        if issues:
-            result = {
-                "chartable": False,
-                "reason": " | ".join(issues),
-                "summary": summary,
-            }
-            print(f"  ⛔ Data NOT chartable:")
-            for issue in issues:
-                print(f"     — {issue}")
-        else:
-            result = {
-                "chartable": True,
-                "reason": "",
-                "summary": summary,
-            }
-            print(f"  ✅ Data validated — chartable ({n_rows:,} rows, "
-                  f"{len(numeric_cols)} numeric, {len(categorical_cols)} categorical cols).")
-
-        state.validation_result = result
-        return json.dumps(result)
-
+        return "\n".join(summary_lines)
 
 class ChartPlanningTool(BaseTool):
     name: str = "chart_planning_tool"
@@ -500,6 +514,114 @@ Rules:
         state.chart_plan = plan
         return json.dumps(plan)
 
+class AnswerFinalizationTool(BaseTool):
+    name: str = "answer_finalization_tool"
+    description: str = (
+        "Finalizes the analytical answer before code generation. Applies the chart plan "
+        "to the DataFrame, performs grouping/filtering/sorting/top_n calculations, and "
+        "stores a concrete answer specification in shared state."
+    )
+    args_schema: type[BaseModel] = FinalizeInput
+
+    def _run(self, user_request: str, feedback: str = "") -> str:
+        df = state.df
+        plan = state.chart_plan
+        if df is None:
+            return json.dumps({"error": "DataFrame not loaded. Run data_profiling_tool first."})
+        if not plan:
+            return json.dumps({"error": "Chart plan not found. Run chart_planning_tool first."})
+
+        x_col = plan.get("x_column")
+        y_col = plan.get("y_column")
+        color_col = plan.get("color_column")
+        size_col = plan.get("size_column")
+        aggregation = (plan.get("aggregation") or "none").lower()
+        top_n = plan.get("top_n")
+
+        columns = df.columns.tolist()
+        selected_cols = [
+            col for col in [x_col, y_col, color_col, size_col]
+            if col and col in columns
+        ]
+        work = df[selected_cols].copy() if selected_cols else df.copy()
+
+        for col in work.columns:
+            if work[col].dtype == bool:
+                work[col] = work[col].map({True: "Yes", False: "No"})
+
+        before_drop = len(work)
+        if selected_cols:
+            work = work.dropna(subset=selected_cols)
+
+        notes = []
+        if before_drop != len(work):
+            notes.append(f"Dropped {before_drop - len(work)} row(s) with missing required values.")
+
+        prepared = work
+        value_column = y_col
+        group_cols = [col for col in [x_col, color_col] if col and col in work.columns]
+
+        try:
+            if aggregation == "count" and x_col and x_col in work.columns:
+                prepared = (
+                    work.groupby(group_cols or [x_col], dropna=False)
+                    .size()
+                    .reset_index(name="count")
+                )
+                value_column = "count"
+                notes.append(f"Calculated row counts grouped by {', '.join(group_cols or [x_col])}.")
+            elif aggregation in {"sum", "mean"} and x_col and y_col and x_col in work.columns and y_col in work.columns:
+                prepared = (
+                    work.groupby(group_cols or [x_col], dropna=False)[y_col]
+                    .agg(aggregation)
+                    .reset_index()
+                )
+                value_column = y_col
+                notes.append(f"Calculated {aggregation} of {y_col} grouped by {', '.join(group_cols or [x_col])}.")
+            elif aggregation not in {"none", ""}:
+                notes.append(f"Aggregation '{aggregation}' was requested but not applicable; using row-level data.")
+
+            if top_n:
+                try:
+                    n = int(top_n)
+                    if n > 0 and len(prepared) > n:
+                        if value_column and value_column in prepared.columns:
+                            prepared = prepared.sort_values(value_column, ascending=False).head(n)
+                            notes.append(f"Kept top {n} rows by {value_column}.")
+                        else:
+                            prepared = prepared.head(n)
+                            notes.append(f"Kept first {n} rows after preparation.")
+                except Exception:
+                    notes.append(f"Ignored invalid top_n value: {top_n}.")
+
+            if plan.get("chart_type") in {"scatter", "bubble"} and len(prepared) > 5000:
+                prepared = prepared.sample(5000, random_state=42)
+                notes.append("Sampled 5,000 rows for scatter/bubble readability.")
+        except Exception as e:
+            prepared = work
+            notes.append(f"Finalization fallback used row-level data because calculation failed: {e}")
+
+        preview = prepared.head(200).replace({np.nan: None}).to_dict(orient="records")
+        finalized = {
+            "user_request": user_request,
+            "chart_plan": plan,
+            "columns_used": selected_cols,
+            "aggregation": aggregation,
+            "value_column": value_column,
+            "prepared_row_count": int(len(prepared)),
+            "prepared_columns": prepared.columns.tolist(),
+            "prepared_data_preview": preview,
+            "calculation_summary": " ".join(notes) if notes else "Using row-level data selected by the chart plan.",
+            "code_instructions": (
+                "Use this finalized answer specification as the source of truth. "
+                "Do not choose different columns, aggregation, chart type, title, or top_n. "
+                "Load the CSV, reproduce these calculations exactly, then render the chart."
+            ),
+            "feedback": feedback,
+        }
+        state.finalized_answer = finalized
+        print(f"  🧮 Finalized answer: {finalized['calculation_summary']}")
+        return json.dumps(finalized, default=str)
 
 class CodeGenerationTool(BaseTool):
     name: str = "code_generation_tool"
@@ -508,12 +630,18 @@ class CodeGenerationTool(BaseTool):
 
     def _run(self, output_path: str, feedback: str = "") -> str:
         plan = state.chart_plan
+        finalized_answer = state.finalized_answer
         profile = state.profile
         if not plan:
             return "# ERROR: No chart plan found in state."
+        if not finalized_answer:
+            return "# ERROR: No finalized answer found in state."
         feedback_section = f"\nPrevious reviewer feedback to fix:\n{feedback}" if feedback else ""
 
         prompt = f"""You are an expert Python data visualization engineer.
+
+Finalized Analytical Answer Specification (SOURCE OF TRUTH):
+{json.dumps(finalized_answer, indent=2, default=str)}
 
 Chart Plan:
 {json.dumps(plan, indent=2)}
@@ -533,8 +661,8 @@ Save the final chart as: {output_path}
 
 Requirements:
 1. Load data with pd.read_csv("{state.csv_path}")
-2. Apply top_n={plan.get('top_n')} filtering if cardinality is high
-3. Apply aggregation: {plan.get('aggregation', 'none')}
+2. Reproduce the finalized answer specification exactly before plotting.
+3. Apply aggregation exactly as finalized: {finalized_answer.get('aggregation', plan.get('aggregation', 'none'))}
 4. Use library: {plan.get('library', 'matplotlib')}
 5. Chart type: {plan.get('chart_type')}
 6. Add: title, subtitle, axis labels, legend, grid where appropriate
@@ -557,6 +685,8 @@ Requirements:
     Never show raw "True"/"False" as axis labels or pie slice labels.
 13. For plotly: use fig.write_image(path) with kaleido; if kaleido unavailable, save as HTML with path.replace('.png','.html')
 14. Close figure after saving: plt.close()
+15. Do NOT reinterpret the user's request. The finalizer has already chosen the calculations,
+    columns, aggregation, and rows. Your job is only to implement that finalized answer.
 
 Return ONLY raw Python code — no markdown fences, no explanations."""
 
@@ -571,7 +701,6 @@ Return ONLY raw Python code — no markdown fences, no explanations."""
         print_code_block(code, chart_index)
         return f"Code generated and stored in state. {len(code.splitlines())} lines. Ready to execute."
 
-
 class CodeExecutionTool(BaseTool):
     name: str = "code_execution_tool"
     description: str = "Executes the Python code stored in state and validates the output chart."
@@ -584,7 +713,6 @@ class CodeExecutionTool(BaseTool):
         success, message = run_code_safely(code, output_path)
         state.chart_path = output_path if success else ""
         return json.dumps({"success": success, "message": message, "output_path": output_path})
-
 
 class ChartReviewTool(BaseTool):
     name: str = "chart_review_tool"
@@ -715,7 +843,6 @@ Only set data_accurate=false if you can see numbers that are clearly impossible 
             "data_accuracy_notes": "",
         }
 
-
 # ─── Agent Definitions ─────────────────────────────────────────────────────────
 
 def build_agents():
@@ -732,19 +859,18 @@ def build_agents():
         llm="gpt-4o",
     )
 
-    # NEW: Validation agent
     validator = Agent(
         role="Data Chartability Validator",
         goal=(
-            "Determine whether the profiled dataset has sufficient data and variation "
-            "to generate a meaningful chart. Flag datasets that are too small, too sparse, "
-            "or otherwise unchartable — before any code is written."
+            "Determine whether the profiled dataset has sufficient data and the right columns "
+            "to generate a meaningful chart for the user's EXACT request. "
+            "If the request does not match the available data, mark it as not chartable "
+            "and explain clearly which data is missing. Do NOT reframe or substitute requests."
         ),
         backstory=(
-            "You are a data quality analyst who has seen countless datasets arrive broken, "
-            "empty, or degenerate. You catch these problems early and produce a clear "
-            "summary of the data so the user still gets useful output even when a chart "
-            "cannot be made."
+            "You are a data quality analyst who catches mismatches between user requests and "
+            "available data. You are honest and direct — if the data doesn't support what the "
+            "user asked for, you say so clearly rather than generating a different chart."
         ),
         tools=[DataValidationTool()],
         verbose=False,
@@ -765,10 +891,29 @@ def build_agents():
         llm="gpt-4o",
     )
 
+    finalizer = Agent(
+        role="Analytical Answer Finalizer",
+        goal=(
+            "Finalize the exact answer behind each chart before code is written. "
+            "Perform calculations, aggregation, sorting, filtering, and top-N selection "
+            "so the coding agent only implements a completed analytical spec."
+        ),
+        backstory=(
+            "You are a meticulous data analyst who prepares the final numbers for visualization. "
+            "You never leave calculations vague for the engineer; you hand over concrete columns, "
+            "rows, aggregation choices, and instructions."
+        ),
+        tools=[AnswerFinalizationTool()],
+        verbose=False,
+        allow_delegation=False,
+        llm="gpt-4o",
+    )
+
     coder = Agent(
         role="Python Visualization Engineer",
         goal=(
-            "Write complete, executable Python code to produce beautiful, publication-quality charts. "
+            "Write complete, executable Python code from the finalized analytical answer spec. "
+            "Do not choose new calculations; implement the finalized answer exactly. "
             "Every chart must use a distinct color per element — never a single repeated color."
         ),
         backstory=(
@@ -811,8 +956,7 @@ def build_agents():
         llm="gpt-4o",
     )
 
-    return profiler, validator, planner, coder, executor, reviewer
-
+    return profiler, validator, planner, finalizer, coder, executor, reviewer
 
 # ─── Task Factories ────────────────────────────────────────────────────────────
 
@@ -832,15 +976,17 @@ def build_preflight_tasks(profiler, validator, user_request: str):
     validate_task = Task(
         description=(
             f"Validate whether the profiled dataset can produce a meaningful chart "
-            f"for the request: '{user_request}'. "
+            f"for the EXACT request: '{user_request}'. "
             f"Call data_validation_tool with user_request='{user_request}'. "
             f"The tool reads the profile from shared state automatically and checks: "
             f"row count (need ≥ 2), column count, variance, null ratios, and unique values. "
+            f"IMPORTANT: If the request does not match the available columns, return chartable=false "
+            f"with a clear explanation of what data is missing. Do NOT reframe the request. "
             f"Return JSON with chartable (bool), reason, and a human-readable data summary."
         ),
         expected_output=(
-            "JSON with 'chartable' (true/false), 'reason' (empty string if chartable, "
-            "explanation if not), and 'summary' (human-readable dataset overview)."
+            "JSON with 'chartable' (true/false), 'reason' (why not chartable, if applicable), "
+            "and 'summary' (human-readable dataset overview)."
         ),
         agent=validator,
         context=[profile_task],
@@ -848,8 +994,7 @@ def build_preflight_tasks(profiler, validator, user_request: str):
 
     return [profile_task, validate_task]
 
-
-def build_chart_tasks(profiler, planner, coder, executor, reviewer,
+def build_chart_tasks(profiler, planner, finalizer, coder, executor, reviewer,
                       user_request: str, output_path: str, feedback: str = ""):
     """Full chart pipeline tasks (profile is already cached at this point)."""
 
@@ -874,16 +1019,32 @@ def build_chart_tasks(profiler, planner, coder, executor, reviewer,
         context=[profile_task],
     )
 
+    finalize_task = Task(
+        description=(
+            f"Finalize the analytical answer for: '{user_request}'. "
+            f"Call answer_finalization_tool with user_request='{user_request}' and feedback='{feedback}'. "
+            f"The tool reads the chart plan and DataFrame from shared state, performs the needed "
+            f"calculations, and stores the finalized answer spec in state.finalized_answer."
+        ),
+        expected_output=(
+            "JSON with finalized calculations, columns used, prepared data preview, "
+            "row count, and implementation instructions."
+        ),
+        agent=finalizer,
+        context=[plan_task],
+    )
+
     code_task = Task(
         description=(
-            f"Generate Python visualization code for the chart plan now stored in state. "
+            f"Generate Python visualization code for the finalized answer spec now stored in state. "
             f"Call code_generation_tool with output_path='{output_path}' and feedback='{feedback}'. "
             f"The tool prints the full code to the terminal automatically. "
+            f"Do not reinterpret the user's request or change the finalized calculations. "
             f"IMPORTANT: The generated code MUST assign a distinct color to every chart element."
         ),
         expected_output="A confirmation message that code was generated and stored in state.",
         agent=coder,
-        context=[plan_task],
+        context=[finalize_task],
     )
 
     exec_task = Task(
@@ -917,16 +1078,19 @@ def build_chart_tasks(profiler, planner, coder, executor, reviewer,
         context=[exec_task],
     )
 
-    return [profile_task, plan_task, code_task, exec_task, review_task]
-
+    return [profile_task, plan_task, finalize_task, code_task, exec_task, review_task]
 
 # ─── Main Orchestrator ─────────────────────────────────────────────────────────
 
 def process_chart_request(
-    profiler, validator, planner, coder, executor, reviewer,
+    profiler, validator, planner, finalizer, coder, executor, reviewer,
     user_request: str,
-    chart_index: int
+    chart_index: int,
+    progress_callback=None
 ) -> dict:
+    def report(step):
+        if progress_callback:
+            progress_callback(step)
     output_path = str(OUTPUT_DIR / f"chart_{chart_index}.png")
     print(f"\n{'='*60}")
     print(f"📊 Chart {chart_index}: {user_request}")
@@ -936,21 +1100,21 @@ def process_chart_request(
     print(f"\n🔍 Step 1/2 — Preflight: profile & validate dataset...")
     state.validation_result = {}
 
-    preflight_tasks = build_preflight_tasks(profiler, validator, user_request)
-    preflight_crew = Crew(
-        agents=[profiler, validator],
-        tasks=preflight_tasks,
-        process=Process.sequential,
-        verbose=False,
-    )
+    report(0) #profile starting
+    profile_task, validate_task = build_preflight_tasks(profiler, validator, user_request)
+    
     try:
-        preflight_crew.kickoff()
+        Crew(agents=[profiler], tasks=[profile_task], process=Process.sequential, verbose=False).kickoff()
+        report(1) #Validate starting
+        Crew(agents=[validator], tasks=[validate_task], process=Process.sequential, verbose=False).kickoff()
     except Exception as e:
-        print(f"⚠️  Preflight crew error: {e} — proceeding with caution.")
+        print(f"⚠️  Preflight Crew Error: {e} - proceeding with caution.")
 
     val = state.validation_result
+
+    # ── Hard skip: dataset is unchartable OR request doesn't match data ────────
     if val and not val.get("chartable", True):
-        print(f"\n⛔ Chart {chart_index} SKIPPED — dataset is not chartable.")
+        print(f"\n⛔ Chart {chart_index} SKIPPED — cannot generate this chart.")
         for line in val.get("reason", "").split(" | "):
             print(f"   — {line}")
         return {
@@ -967,25 +1131,48 @@ def process_chart_request(
     print(f"\n🚀 Step 2/2 — Generating chart...")
     feedback     = ""
     review_json  = {}
-    final_result = {"request": user_request, "status": "failed", "path": None, "review": None}
+    final_result = {
+        "request": user_request,
+        "status":  "failed",
+        "path":    None,
+        "review":  None,
+    }
 
     for attempt in range(1, MAX_RETRY_ROUNDS + 1):
         print(f"\n🔄 Attempt {attempt}/{MAX_RETRY_ROUNDS}")
-        tasks = build_chart_tasks(
-            profiler, planner, coder, executor, reviewer,
+        state.finalized_answer = {}
+        state.generated_code = ""
+
+        profile_task, plan_task, finalize_task, code_task, exec_task, review_task = build_chart_tasks(
+            profiler, planner, finalizer, coder, executor, reviewer,
             user_request, output_path, feedback
         )
-        crew = Crew(
-            agents=[profiler, planner, coder, executor, reviewer],
-            tasks=tasks,
-            process=Process.sequential,
-            verbose=False,
-        )
-        try:
-            result = crew.kickoff()
-        except Exception as e:
-            print(f"❌ Crew error: {e}")
-            traceback.print_exc()
+
+        stage_map = [
+            (profile_task, profiler, 0),
+            (plan_task, planner, 2),
+            (finalize_task, finalizer, 3),
+            (code_task, coder, 4),
+            (exec_task, executor, 5),
+            (review_task, reviewer, 6),
+        ]
+
+        result = None
+        crew_failed = False
+        for task, agent, step in stage_map:
+            report(step)
+            try:
+                result = Crew(
+                    agents=[agent], tasks=[task],
+                    process=Process.sequential, verbose=False,
+                ).kickoff()
+            except Exception as e:
+                print(f"❌ Crew error at step {step}: {e}")
+                traceback.print_exc()
+                crew_failed = True
+                break
+
+        if crew_failed:
             continue
 
         raw_output  = str(result.raw if hasattr(result, "raw") else result)
@@ -1002,7 +1189,6 @@ def process_chart_request(
         score           = review_json.get("score", 0)
         colors_distinct = review_json.get("colors_distinct", "unknown")
         data_accurate   = review_json.get("data_accurate", "unknown")
-
         answers_request = review_json.get("answers_request", "unknown")
 
         feedback_parts = [review_json.get("feedback", "")]
@@ -1052,7 +1238,6 @@ def process_chart_request(
 
     return final_result
 
-
 def validate_csv(csv_path: str) -> bool:
     if not os.path.exists(csv_path):
         print(f"❌ File not found: {csv_path}")
@@ -1069,7 +1254,6 @@ def validate_csv(csv_path: str) -> bool:
         print(f"❌ Failed to read CSV: {e}")
         return False
     return True
-
 
 def run_visualization_agent(csv_path: str, chart_requests: list[str]):
     print("\n" + "="*60)
@@ -1088,7 +1272,7 @@ def run_visualization_agent(csv_path: str, chart_requests: list[str]):
     print(f"📋 Requests : {len(chart_requests)}")
     print(f"💾 Output   : {OUTPUT_DIR}/")
 
-    profiler, validator, planner, coder, executor, reviewer = build_agents()
+    profiler, validator, planner, finalizer, coder, executor, reviewer = build_agents()
 
     print("\n⚡ Pre-loading dataset profile...")
     profiling_tool = DataProfilingTool()
@@ -1106,7 +1290,7 @@ def run_visualization_agent(csv_path: str, chart_requests: list[str]):
             all_results.append({"request": request, "status": "skipped"})
             continue
         result = process_chart_request(
-            profiler, validator, planner, coder, executor, reviewer,
+            profiler, validator, planner, finalizer, coder, executor, reviewer,
             request, i
         )
         all_results.append(result)
@@ -1140,7 +1324,6 @@ def run_visualization_agent(csv_path: str, chart_requests: list[str]):
     print(f"📁 Charts saved in : {OUTPUT_DIR}/")
     print("="*60)
     return all_results
-
 
 # ─── CLI Entry Point ───────────────────────────────────────────────────────────
 
